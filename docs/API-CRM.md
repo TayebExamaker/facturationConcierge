@@ -33,13 +33,30 @@ Erreurs : `{ "error": { "code": "...", "message": "..." } }` — 401 clé invali
 
 # Serveur MCP (Claude)
 
-Permet à Claude (claude.ai, app desktop/mobile, Claude Code) de lire les factures et d'enregistrer les paiements.
+Permet à Claude (claude.ai, app desktop/mobile, Claude Code) ou à une autre app compatible MCP de lire les factures, d'enregistrer les paiements et — avec la clé d'écriture — de créer et modifier des factures.
+
+## Deux clés, deux niveaux d'accès
+
+| Variable (Vercel) | Accès sur `/api/mcp` | Accès sur `/api/v1` |
+|---|---|---|
+| `CRM_API_KEY` (≥ 24 car.) | Lecture + paiements + statut | Lecture |
+| `MCP_WRITE_KEY` (≥ 32 car.) | Tout ce qui précède **+ création / modification de factures, credit notes** | Refusée |
+
+- Générer une clé : `node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"`
+- Les deux clés doivent être **différentes** (une valeur présente dans les deux variables n'obtient que l'accès standard).
+- Rotation sans coupure : mettre `ancienne,nouvelle`, mettre à jour les apps, puis retirer l'ancienne. Redéployer après tout changement de variable.
+- Tant que `MCP_WRITE_KEY` est vide, aucune création / modification n'est possible via MCP, et les outils correspondants n'apparaissent même pas.
+
+## Connexion
 
 - **claude.ai / app Claude** : Réglages → Connecteurs → *Ajouter un connecteur personnalisé* → URL :
-  `https://facturation-concierge.vercel.app/api/mcp/<CRM_API_KEY>`
-  (la clé est dans l'URL car ce formulaire n'accepte pas de header — ne partage jamais cette URL).
+  `https://facturation-concierge.vercel.app/api/mcp/<CLÉ>`
+  (la clé est dans l'URL car ce formulaire n'accepte pas de header — ne partage jamais cette URL, elle vaut mot de passe).
 - **Claude Code** :
-  `claude mcp add --transport http concierge https://facturation-concierge.vercel.app/api/mcp --header "Authorization: Bearer <CRM_API_KEY>"`
+  `claude mcp add --transport http concierge https://facturation-concierge.vercel.app/api/mcp --header "Authorization: Bearer <CLÉ>"`
+- **Autre app** : `POST https://facturation-concierge.vercel.app/api/mcp` avec `Authorization: Bearer <CLÉ>` (ou `X-API-Key`). Préférer le header à l'URL dès que l'app le permet : une URL finit dans les journaux d'accès.
+
+`<CLÉ>` = `CRM_API_KEY` pour un accès lecture + paiements, `MCP_WRITE_KEY` pour pouvoir aussi créer / modifier.
 
 Outils exposés :
 
@@ -54,5 +71,19 @@ Outils exposés :
 | `record_payment` ✏️ | Enregistre un paiement : solde complet → statut `paid` ; partiel → déduit ("Amount paid") |
 | `record_payments` ✏️ | Même chose par lot (100 max) — pour un rapprochement complet |
 | `set_invoice_status` ✏️ | Change le statut |
+| `create_invoice` ✏️🔑 | Crée une facture. Numéro attribué par le serveur, totaux recalculés depuis les lignes, `amount_paid` pour un acompte |
+| `update_invoice` ✏️🔑 | Modifie une facture : seuls les champs envoyés changent. `items` remplace toutes les lignes, `add_items` en ajoute |
+| `create_credit_note` ✏️🔑 | Credit note sur une facture (totale, ou partielle avec `amount`) |
 
-Les outils ✏️ écrivent dans la base. Pas de création, d'édition de lignes ni de suppression via MCP.
+✏️ = écrit dans la base. 🔑 = nécessite `MCP_WRITE_KEY`.
+
+## Garde-fous
+
+- **Jamais accessible par MCP, quelle que soit la clé** : la suppression d'un document, les coordonnées bancaires (bloc global de `/settings` et `payment_instructions` d'une facture — une facture créée par MCP suit toujours le bloc global), les factures de l'autre société qui partage la table.
+- Les coordonnées bancaires ne sont jamais renvoyées dans les réponses.
+- Arguments validés strictement : tout champ inconnu est refusé (pas ignoré), longueurs et montants bornés, 100 lignes max, dates et devises vérifiées.
+- Le numéro de facture et les totaux ne sont jamais fournis par l'appelant.
+- Une facture `paid` ou une credit note a ses montants et sa devise verrouillés.
+- `update_invoice` n'écrit que si la facture n'a pas changé depuis sa lecture (pas d'écrasement d'une modification faite en parallèle dans l'app).
+- Requête limitée à 512 Ko, lot JSON-RPC limité à 20 messages traités un par un.
+- Chaque écriture laisse une ligne `[mcp] write` dans les logs serveur (outil, niveau d'accès, numéro, heure — ni données client ni clé).

@@ -9,6 +9,8 @@
 // are serialised through `toApiInvoice`, which deliberately leaves out the
 // bank-details block (`payment_instructions`).
 
+import { createHash, timingSafeEqual } from "node:crypto";
+
 import { createClient } from "@supabase/supabase-js";
 import { NextResponse } from "next/server";
 
@@ -37,12 +39,21 @@ export function preflight(): NextResponse {
   return new NextResponse(null, { status: 204, headers: CORS_HEADERS });
 }
 
-/** Constant-time string comparison (length leak only). */
+/**
+ * Constant-time string comparison. Both sides are hashed first so neither the
+ * length nor the content of the configured key leaks through timing.
+ */
 function safeEqual(a: string, b: string): boolean {
-  if (a.length !== b.length) return false;
-  let diff = 0;
-  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
-  return diff === 0;
+  const ha = createHash("sha256").update(a).digest();
+  const hb = createHash("sha256").update(b).digest();
+  return timingSafeEqual(ha, hb);
+}
+
+/** True when `provided` equals one of `keys` — always compares against all of them. */
+function matchesAny(keys: string[], provided: string): boolean {
+  let hit = false;
+  for (const k of keys) if (safeEqual(k, provided)) hit = true;
+  return hit;
 }
 
 function configuredKeys(): string[] {
@@ -68,8 +79,41 @@ export function keyFromHeaders(req: Request): string {
 export function checkKey(provided: string): "ok" | "invalid" | "disabled" {
   const keys = configuredKeys();
   if (keys.length === 0) return "disabled";
-  if (!provided || !keys.some((k) => safeEqual(k, provided))) return "invalid";
+  if (!provided || !matchesAny(keys, provided)) return "invalid";
   return "ok";
+}
+
+/**
+ * Keys allowed to create / edit invoices through the MCP endpoint
+ * (MCP_WRITE_KEY, ≥32 chars, comma-separated to rotate). Deliberately a
+ * different secret from CRM_API_KEY: the key handed to a read-only CRM must
+ * never be able to issue or rewrite an invoice. A value that is also listed in
+ * CRM_API_KEY is ignored here, so one leaked key cannot carry both roles.
+ */
+function fullAccessKeys(): string[] {
+  const standard = new Set(configuredKeys());
+  return (process.env.MCP_WRITE_KEY ?? "")
+    .split(",")
+    .map((k) => k.trim())
+    .filter((k) => k.length >= 32 && !standard.has(k));
+}
+
+export type McpScope = "standard" | "full";
+
+/**
+ * Resolves the MCP key to a scope:
+ *   "standard" (CRM_API_KEY)  — read + record payments / set status
+ *   "full"     (MCP_WRITE_KEY) — standard + create / edit invoices, credit notes
+ */
+export function mcpScope(provided: string): McpScope | "invalid" | "disabled" {
+  const standard = configuredKeys();
+  const full = fullAccessKeys();
+  if (standard.length === 0 && full.length === 0) return "disabled";
+  if (!provided) return "invalid";
+  const isFull = matchesAny(full, provided);
+  const isStandard = matchesAny(standard, provided);
+  if (isFull) return "full";
+  return isStandard ? "standard" : "invalid";
 }
 
 /**
